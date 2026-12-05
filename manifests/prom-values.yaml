@@ -1,0 +1,27 @@
+﻿nodeExporter:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    replicas: 2
+    retention: 6h
+    replicaExternalLabelName: "replica"
+    prometheusExternalLabelName: "cluster"
+    externalLabels:
+      cluster: "docker-desktop"
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "512Mi"
+      limits:
+        cpu: "500m"
+        memory: "1Gi"
+    thanos:
+      objectStorageConfig:
+        existingSecret:
+          name: thanos-objstore-config
+          key: objstore.yml
+  thanosService:
+    enabled: true
+  thanosServiceMonitor:
+    enabled: true

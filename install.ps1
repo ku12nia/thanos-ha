@@ -1,6 +1,7 @@
 # ==============================================================================
-# Script: install.ps1
-# Deskripsi: Automasi Setup Lab Prometheus + Thanos + MinIO + Grafana (Minikube)
+# Script: install.ps1 (FINAL)
+# Deskripsi: Automasi Setup Lab Prometheus + Thanos + MinIO + Grafana + Ingress
+# Target: Docker Desktop Built-in Kubernetes
 # ==============================================================================
 
 $ErrorActionPreference = "Stop"
@@ -40,43 +41,35 @@ Get-Content $EnvFile | ForEach-Object {
 }
 Write-Step "Variabel dari .env berhasil dimuat."
 
-$RequiredTools = @("docker", "minikube", "kubectl", "helm")
+$RequiredTools = @("docker", "kubectl", "helm")
 foreach ($tool in $RequiredTools) {
     if (-Not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "Tool '$tool' tidak ditemukan di PATH. Harap install terlebih dahulu."
     }
 }
-Write-Step "Semua CLI (docker, minikube, kubectl, helm) tersedia."
 
-# Cek apakah Docker Engine berjalan
 docker info > $null 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop belum berjalan. Silakan jalankan Docker Desktop terlebih dahulu."
 }
-Write-Step "Docker Engine aktif."
+Write-Step "Docker Engine dan CLI (docker, kubectl, helm) siap."
 
 # ==============================================================================
-# PHASE 1: Inisialisasi Cluster Minikube & Namespace
+# PHASE 1: Validasi Cluster & Namespace
 # ==============================================================================
-Write-Phase "PHASE 1: Inisialisasi Cluster Minikube ($env:MINIKUBE_PROFILE)"
+Write-Phase "PHASE 1: Validasi Cluster ($env:KUBE_CONTEXT) & Namespace"
 
-$ProfileStatus = minikube status -p $env:MINIKUBE_PROFILE --format="{{.Host}}" 2>$null
-if ($ProfileStatus -ne "Running") {
-    Write-Step "Menjalankan Minikube profile '$env:MINIKUBE_PROFILE'..."
-    minikube start -p $env:MINIKUBE_PROFILE --cpus=$env:MINIKUBE_CPUS --memory=$env:MINIKUBE_MEMORY
-} else {
-    Write-Step "Minikube profile '$env:MINIKUBE_PROFILE' sudah berstatus Running."
+kubectl config use-context $env:KUBE_CONTEXT | Out-Null
+kubectl cluster-info > $null 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "Kubernetes di Docker Desktop belum aktif."
 }
-
-kubectl config use-context $env:MINIKUBE_PROFILE | Out-Null
 
 $NsExists = kubectl get namespace $env:NAMESPACE --ignore-not-found
 if (-Not $NsExists) {
-    Write-Step "Membuat namespace '$env:NAMESPACE'..."
     kubectl create namespace $env:NAMESPACE
-} else {
-    Write-Step "Namespace '$env:NAMESPACE' sudah tersedia."
 }
+Write-Step "Cluster '$env:KUBE_CONTEXT' dan namespace '$env:NAMESPACE' siap."
 
 # ==============================================================================
 # PHASE 2: Generate Manifests & Values YAML
@@ -87,7 +80,100 @@ if (-Not (Test-Path $ManifestsDir)) {
     New-Item -ItemType Directory -Path $ManifestsDir | Out-Null
 }
 
-# 1. Secret Object Storage untuk Thanos
+# 1. Manifest MinIO (Deployment, Service & Bucket Init Job)
+$MinioManifestPath = Join-Path $ManifestsDir "minio-stack.yaml"
+$MinioManifestContent = @"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $env:RELEASE_MINIO
+  namespace: $env:NAMESPACE
+spec:
+  selector:
+    matchLabels:
+      app: $env:RELEASE_MINIO
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: $env:RELEASE_MINIO
+    spec:
+      containers:
+        - name: minio
+          image: $env:MINIO_IMAGE
+          args:
+            - server
+            - /data
+            - --console-address
+            - ":9001"
+          env:
+            - name: MINIO_ROOT_USER
+              value: "$env:MINIO_ROOT_USER"
+            - name: MINIO_ROOT_PASSWORD
+              value: "$env:MINIO_ROOT_PASSWORD"
+          ports:
+            - containerPort: 9000
+              name: api
+            - containerPort: 9001
+              name: console
+          resources:
+            requests:
+              memory: "$env:MINIO_MEM_REQUEST"
+            limits:
+              memory: "$env:MINIO_MEM_LIMIT"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: $env:RELEASE_MINIO
+  namespace: $env:NAMESPACE
+spec:
+  selector:
+    app: $env:RELEASE_MINIO
+  ports:
+    - name: api
+      port: 9000
+      targetPort: 9000
+    - name: console
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-create-bucket
+  namespace: $env:NAMESPACE
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: $env:MINIO_CLI_IMAGE
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              value: "$env:MINIO_ROOT_USER"
+            - name: AWS_SECRET_ACCESS_KEY
+              value: "$env:MINIO_ROOT_PASSWORD"
+            - name: AWS_DEFAULT_REGION
+              value: "us-east-1"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until aws --endpoint-url http://$env:RELEASE_MINIO`:9000 s3 ls; do sleep 2; done;
+              aws --endpoint-url http://$env:RELEASE_MINIO`:9000 s3 mb s3://$env:MINIO_BUCKET || true;
+"@
+Set-Content -Path $MinioManifestPath -Value $MinioManifestContent -Encoding UTF8
+
+# 2. Secret Object Storage untuk Thanos
 $ObjstoreSecretPath = Join-Path $ManifestsDir "thanos-objstore-secret.yaml"
 $ObjstoreSecretContent = @"
 apiVersion: v1
@@ -107,19 +193,28 @@ stringData:
       insecure: true
 "@
 Set-Content -Path $ObjstoreSecretPath -Value $ObjstoreSecretContent -Encoding UTF8
-Write-Step "Generated: $ObjstoreSecretPath"
 
-# 2. Helm Values Kube-Prometheus Stack (HA + Thanos Sidecar)
+# 3. Helm Values Kube-Prometheus Stack (Disable nodeExporter untuk Docker Desktop)
 $PromValuesPath = Join-Path $ManifestsDir "prom-values.yaml"
 $PromValuesContent = @"
+nodeExporter:
+  enabled: false
+
 prometheus:
   prometheusSpec:
-    replicas: 2
-    retention: 6h
+    replicas: $env:PROM_REPLICAS
+    retention: $env:PROM_RETENTION
     replicaExternalLabelName: "replica"
     prometheusExternalLabelName: "cluster"
     externalLabels:
-      cluster: "$env:MINIKUBE_PROFILE"
+      cluster: "$env:KUBE_CONTEXT"
+    resources:
+      requests:
+        cpu: "$env:PROM_CPU_REQUEST"
+        memory: "$env:PROM_MEM_REQUEST"
+      limits:
+        cpu: "$env:PROM_CPU_LIMIT"
+        memory: "$env:PROM_MEM_LIMIT"
     thanos:
       objectStorageConfig:
         existingSecret:
@@ -131,11 +226,19 @@ prometheus:
     enabled: true
 "@
 Set-Content -Path $PromValuesPath -Value $PromValuesContent -Encoding UTF8
-Write-Step "Generated: $PromValuesPath"
 
-# 3. Helm Values Thanos (Query, Store Gateway, Compactor)
+# 4. Helm Values Thanos (Official Quay.io Image + Anti-OOM StoreGateway)
 $ThanosValuesPath = Join-Path $ManifestsDir "thanos-values.yaml"
 $ThanosValuesContent = @"
+global:
+  security:
+    allowInsecureImages: true
+
+image:
+  registry: $env:THANOS_IMAGE_REGISTRY
+  repository: $env:THANOS_IMAGE_REPO
+  tag: $env:THANOS_IMAGE_TAG
+
 existingObjstoreSecret: "thanos-objstore-config"
 
 query:
@@ -144,81 +247,167 @@ query:
     enabled: true
     sidecarsService: "$env:RELEASE_PROM-kube-prometheus-thanos-discovery"
     sidecarsNamespace: "$env:NAMESPACE"
+  resources:
+    requests:
+      memory: "$env:THANOS_QUERY_MEM_REQUEST"
+    limits:
+      memory: "$env:THANOS_QUERY_MEM_LIMIT"
 
 queryFrontend:
   enabled: false
 
 storegateway:
   enabled: true
+  resources:
+    requests:
+      memory: "$env:THANOS_STORE_MEM_REQUEST"
+    limits:
+      memory: "$env:THANOS_STORE_MEM_LIMIT"
 
 compactor:
   enabled: true
   retentionResolutionRaw: 30d
   retentionResolution5m: 90d
   retentionResolution1h: 1y
+  resources:
+    requests:
+      memory: "$env:THANOS_COMPACTOR_MEM_REQUEST"
+    limits:
+      memory: "$env:THANOS_COMPACTOR_MEM_LIMIT"
 "@
 Set-Content -Path $ThanosValuesPath -Value $ThanosValuesContent -Encoding UTF8
-Write-Step "Generated: $ThanosValuesPath"
+
+# 5. Ingress Manifest untuk Thanos Query, Grafana, dan MinIO Console
+$IngressPath = Join-Path $ManifestsDir "monitoring-ingress.yaml"
+$IngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: monitoring-ingress
+  namespace: $env:NAMESPACE
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $env:HOST_THANOS
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $env:RELEASE_THANOS-query
+                port:
+                  number: 9090
+    - host: $env:HOST_GRAFANA
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $env:RELEASE_PROM-grafana
+                port:
+                  number: 80
+    - host: $env:HOST_MINIO
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $env:RELEASE_MINIO
+                port:
+                  number: 9001
+"@
+Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
+Write-Step "Seluruh manifest YAML (MinIO, Secret, Values, dan Ingress) berhasil di-generate."
 
 # ==============================================================================
-# PHASE 3: Update Helm Repositories
+# PHASE 3: Update Helm Repositories & Install Ingress-Nginx
 # ==============================================================================
-Write-Phase "PHASE 3: Konfigurasi Helm Repositories"
+Write-Phase "PHASE 3: Helm Repositories & Ingress-Nginx Controller"
 
-helm repo add minio https://charts.min.io/ --force-update
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
 helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
 helm repo update
-Write-Step "Seluruh Helm repository berhasil diperbarui."
+
+Write-Step "Memastikan Ingress-Nginx Controller terpasang..."
+helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
+    --namespace ingress-nginx --create-namespace `
+    --set controller.service.type=LoadBalancer `
+    --wait --timeout 5m
 
 # ==============================================================================
 # PHASE 4: Deploy MinIO & Secret Object Storage
 # ==============================================================================
 Write-Phase "PHASE 4: Deploy MinIO Object Storage & Secret"
 
-helm upgrade --install $env:RELEASE_MINIO minio/minio `
-    --namespace $env:NAMESPACE `
-    --set rootUser=$env:MINIO_ROOT_USER `
-    --set rootPassword=$env:MINIO_ROOT_PASSWORD `
-    --set persistence.size=$env:MINIO_STORAGE_SIZE `
-    --set "buckets[0].name=$env:MINIO_BUCKET" `
-    --set "buckets[0].policy=none" `
-    --set mode=standalone `
-    --set resources.requests.memory=512Mi `
-    --wait
-
+kubectl delete job minio-create-bucket -n $env:NAMESPACE --ignore-not-found | Out-Null
+kubectl apply -f $MinioManifestPath
 kubectl apply -f $ObjstoreSecretPath
-Write-Step "MinIO dan Secret 'thanos-objstore-config' siap digunakan."
+
+Write-Step "Menunggu Pod MinIO siap (Ready)..."
+kubectl wait --for=condition=ready pod -l app=$env:RELEASE_MINIO -n $env:NAMESPACE --timeout=180s
+Write-Step "Menunggu Job pembuatan bucket '$env:MINIO_BUCKET' selesai..."
+kubectl wait --for=condition=complete job/minio-create-bucket -n $env:NAMESPACE --timeout=180s
+Write-Step "MinIO dan bucket '$env:MINIO_BUCKET' siap digunakan."
 
 # ==============================================================================
-# PHASE 5: Deploy Kube-Prometheus Stack & Thanos Components
+# PHASE 5: Deploy Kube-Prometheus Stack, Thanos & Ingress
 # ==============================================================================
-Write-Phase "PHASE 5: Deploy Kube-Prometheus Stack & Thanos"
+Write-Phase "PHASE 5: Deploy Kube-Prometheus Stack, Thanos & Ingress"
 
-Write-Step "Installing Kube-Prometheus Stack (dengan 2 replika & Thanos Sidecar)..."
+Write-Step "Deploying Kube-Prometheus Stack..."
 helm upgrade --install $env:RELEASE_PROM prometheus-community/kube-prometheus-stack `
     --namespace $env:NAMESPACE `
     -f $PromValuesPath `
     --wait --timeout 10m
 
-Write-Step "Installing Thanos (Query, Store Gateway, Compactor)..."
+Write-Step "Deploying Thanos ($env:THANOS_IMAGE_REGISTRY/$env:THANOS_IMAGE_REPO`:$env:THANOS_IMAGE_TAG)..."
 helm upgrade --install $env:RELEASE_THANOS bitnami/thanos `
     --namespace $env:NAMESPACE `
     -f $ThanosValuesPath `
     --wait --timeout 10m
 
+# Restart storegateway jika sebelumnya sempat CrashLoopBackOff sebelum MinIO siap
+kubectl delete pod -l app.kubernetes.io/component=storegateway -n $env:NAMESPACE --ignore-not-found | Out-Null
+
+Write-Step "Menerapkan Ingress rules..."
+kubectl apply -f $IngressPath
+
 # ==============================================================================
-# PHASE 6: Verifikasi Status & Ringkasan Akses
+# PHASE 6: Konfigurasi Hosts Windows, Verifikasi Pod & Ringkasan Akses
 # ==============================================================================
-Write-Phase "PHASE 6: Verifikasi Pod & Informasi Akses"
+Write-Phase "PHASE 6: Konfigurasi Hosts Lokal & Verifikasi Pod"
+
+$HostsFile = "C:\Windows\System32\drivers\etc\hosts"
+$HostsEntry = "127.0.0.1 $env:HOST_THANOS $env:HOST_GRAFANA $env:HOST_MINIO"
+$HostsContent = Get-Content $HostsFile -Raw
+
+if ($HostsContent -notmatch [regex]::Escape($env:HOST_THANOS) -or $HostsContent -notmatch [regex]::Escape($env:HOST_MINIO)) {
+    try {
+        Add-Content -Path $HostsFile -Value "`n$HostsEntry" -ErrorAction Stop
+        ipconfig /flushdns | Out-Null
+        Write-Step "Berhasil menambahkan '$HostsEntry' ke file hosts Windows."
+    } catch {
+        Write-Host "[!] Gagal menulis ke $HostsFile (butuh Administrator). Jalankan manual di PowerShell Admin:" -ForegroundColor Yellow
+        Write-Host "    Add-Content -Path `"$HostsFile`" -Value `"`n$HostsEntry`"" -ForegroundColor White
+    }
+} else {
+    Write-Step "Entri domain lokal sudah terdaftar di file hosts Windows."
+}
 
 kubectl get pods -n $env:NAMESPACE
+kubectl get ingress -n $env:NAMESPACE
 
 $GrafanaPassBytes = [System.Convert]::FromBase64String((kubectl get secret -n $env:NAMESPACE "$env:RELEASE_PROM-grafana" -o jsonpath="{.data.admin-password}"))
 $GrafanaPass = [System.Text.Encoding]::UTF8.GetString($GrafanaPassBytes)
 
-Write-Host "`nSetup Lab Thanos Selesai! Gunakan perintah berikut di terminal terpisah untuk akses UI:" -ForegroundColor Yellow
-Write-Host "1. Thanos Query UI : kubectl port-forward -n $env:NAMESPACE svc/$env:RELEASE_THANOS-query 9090:9090"
-Write-Host "2. Grafana UI      : kubectl port-forward -n $env:NAMESPACE svc/$env:RELEASE_PROM-grafana 3000:80 (User: admin | Pass: $GrafanaPass)"
-Write-Host "3. MinIO Console   : kubectl port-forward -n $env:NAMESPACE svc/$env:RELEASE_MINIO-console 9001:9001 (User: $env:MINIO_ROOT_USER | Pass: $env:MINIO_ROOT_PASSWORD)"
-Write-Host "`nURL Data Source Prometheus di Grafana: http://$env:RELEASE_THANOS-query.$env:NAMESPACE.svc.cluster.local:9090" -ForegroundColor Green
+Write-Host "`nSetup Lab Thanos Selesai! Akses langsung via Browser:" -ForegroundColor Green
+Write-Host "1. Thanos Query UI : http://$env:HOST_THANOS"
+Write-Host "2. Grafana UI      : http://$env:HOST_GRAFANA (User: admin | Pass: $GrafanaPass)"
+Write-Host "3. MinIO Console   : http://$env:HOST_MINIO (User: $env:MINIO_ROOT_USER | Pass: $env:MINIO_ROOT_PASSWORD)"
+Write-Host "`nURL Data Source Prometheus di Grafana: http://$env:RELEASE_THANOS-query.$env:NAMESPACE.svc.cluster.local:9090" -ForegroundColor Cyan

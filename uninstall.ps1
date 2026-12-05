@@ -1,10 +1,11 @@
 # ==============================================================================
-# Script: uninstall-thanos-lab.ps1
-# Deskripsi: Automasi Cleanup & Uninstall Lab Prometheus + Thanos + Grafana
+# Script: uninstall.ps1
+# Deskripsi: Automasi Cleanup & Uninstall Lab Prometheus + Thanos + MinIO + Grafana
+# Target: Docker Desktop Built-in Kubernetes
 # ==============================================================================
 
 param(
-    [switch]$DeleteCluster
+    [switch]$RemoveIngressController
 )
 
 $ErrorActionPreference = "Continue"
@@ -50,15 +51,12 @@ Write-Step "Variabel dari .env berhasil dimuat."
 # ==============================================================================
 Write-Phase "PHASE 1: Uninstall Helm Releases di Namespace '$env:NAMESPACE'"
 
-$CurrentContext = kubectl config current-context 2>$null
-if ($CurrentContext -ne $env:MINIKUBE_PROFILE) {
-    kubectl config use-context $env:MINIKUBE_PROFILE 2>$null | Out-Null
-}
+kubectl config use-context $env:KUBE_CONTEXT 2>$null | Out-Null
 
 $Releases = @($env:RELEASE_THANOS, $env:RELEASE_PROM, $env:RELEASE_MINIO)
 foreach ($release in $Releases) {
     if ($release) {
-        $exists = helm list -n $env:NAMESPACE -q | Where-Object { $_ -eq $release }
+        $exists = helm list -n $env:NAMESPACE -q 2>$null | Where-Object { $_ -eq $release }
         if ($exists) {
             Write-Step "Menghapus Helm release '$release'..."
             helm uninstall $release -n $env:NAMESPACE --wait
@@ -69,12 +67,25 @@ foreach ($release in $Releases) {
 }
 
 # ==============================================================================
-# PHASE 2: Hapus Secret, PVC, CRD Prometheus & Namespace
+# PHASE 2: Hapus Native Resources (MinIO Deployment/Job/Svc, Ingress, Secret)
 # ==============================================================================
-Write-Phase "PHASE 2: Pembersihan Secret, PVC, CRD, dan Namespace"
+Write-Phase "PHASE 2: Pembersihan Native Kubernetes Resources"
+
+Write-Step "Menghapus MinIO Deployment, Service, dan Job..."
+kubectl delete job minio-create-bucket -n $env:NAMESPACE --ignore-not-found
+kubectl delete deployment $env:RELEASE_MINIO -n $env:NAMESPACE --ignore-not-found
+kubectl delete service $env:RELEASE_MINIO -n $env:NAMESPACE --ignore-not-found
+
+Write-Step "Menghapus Ingress 'monitoring-ingress'..."
+kubectl delete ingress monitoring-ingress -n $env:NAMESPACE --ignore-not-found
 
 Write-Step "Menghapus Secret 'thanos-objstore-config'..."
 kubectl delete secret thanos-objstore-config -n $env:NAMESPACE --ignore-not-found
+
+# ==============================================================================
+# PHASE 3: Hapus PVC, Namespace & CRD Prometheus
+# ==============================================================================
+Write-Phase "PHASE 3: Pembersihan PVC, Namespace & CRD Prometheus"
 
 Write-Step "Menghapus seluruh PersistentVolumeClaim (PVC) di namespace '$env:NAMESPACE'..."
 kubectl delete pvc --all -n $env:NAMESPACE --ignore-not-found
@@ -88,26 +99,20 @@ if ($PromCrds) {
     $PromCrds | ForEach-Object { kubectl delete $_ --ignore-not-found }
 }
 
+if ($RemoveIngressController) {
+    Write-Step "Menghapus Ingress-Nginx Controller..."
+    helm uninstall ingress-nginx -n ingress-nginx --wait 2>$null
+    kubectl delete namespace ingress-nginx --ignore-not-found
+}
+
 # ==============================================================================
-# PHASE 3: Hapus Generated Manifests Lokal
+# PHASE 4: Hapus Folder Generated Manifests Lokal
 # ==============================================================================
-Write-Phase "PHASE 3: Pembersihan Folder Generated Manifests"
+Write-Phase "PHASE 4: Pembersihan Folder Generated Manifests"
 
 if (Test-Path $ManifestsDir) {
     Write-Step "Menghapus direktori '$ManifestsDir'..."
     Remove-Item -Path $ManifestsDir -Recurse -Force
 }
 
-# ==============================================================================
-# PHASE 4: Opsional - Hapus Minikube Profile
-# ==============================================================================
-if ($DeleteCluster) {
-    Write-Phase "PHASE 4: Menghapus Cluster Minikube ($env:MINIKUBE_PROFILE)"
-    Write-Step "Menjalankan minikube delete -p $env:MINIKUBE_PROFILE..."
-    minikube delete -p $env:MINIKUBE_PROFILE
-} else {
-    Write-Host "`n[INFO] Cluster Minikube '$env:MINIKUBE_PROFILE' tetap dipertahankan." -ForegroundColor Green
-    Write-Host "[INFO] Jalankan '.\uninstall.ps1 -DeleteCluster' jika ingin menghapus VM/container Minikube sepenuhnya." -ForegroundColor Green
-}
-
-Write-Host "`nProses Uninstall Selesai!" -ForegroundColor Yellow
+Write-Host "`nProses Uninstall Selesai! Cluster Docker Desktop Kubernetes kembali bersih." -ForegroundColor Green

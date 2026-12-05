@@ -1,0 +1,44 @@
+﻿global:
+  security:
+    allowInsecureImages: true
+
+image:
+  registry: quay.io
+  repository: thanos/thanos
+  tag: v0.37.2
+
+existingObjstoreSecret: "thanos-objstore-config"
+
+query:
+  enabled: true
+  dnsDiscovery:
+    enabled: true
+    sidecarsService: "kube-prom-kube-prometheus-thanos-discovery"
+    sidecarsNamespace: "monitoring"
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"
+
+queryFrontend:
+  enabled: false
+
+storegateway:
+  enabled: true
+  resources:
+    requests:
+      memory: "512Mi"
+    limits:
+      memory: "1Gi"
+
+compactor:
+  enabled: true
+  retentionResolutionRaw: 30d
+  retentionResolution5m: 90d
+  retentionResolution1h: 1y
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"

@@ -61,7 +61,7 @@ Alokasi *resource* minimal untuk cluster Minikube: **4 vCPU** dan **4 GB RAM**.
 ```text
 thanos-ha-observability-lab/
 ├── .env                       # Variabel konfigurasi cluster, MinIO, dan Helm release
-├── deploy-thanos-lab.ps1      # Script otomasi deployment multi-fase
+├── install.ps1                # Script otomasi deployment multi-fase
 ├── README.md                  # Dokumentasi proyek
 └── manifests/                 # Otomatis di-generate saat script dijalankan
     ├── thanos-objstore-secret.yaml
@@ -79,7 +79,7 @@ thanos-ha-observability-lab/
 2. **Eksekusi Script Deployment**
    Buka terminal PowerShell di direktori utama proyek dan jalankan:
    ```powershell
-   .\deploy-thanos-lab.ps1
+   .\install.ps1
    ```
    Script akan mengeksekusi 6 fase secara berurutan: validasi CLI, inisialisasi profil Minikube `thanos-lab`, pembuatan manifest YAML dinamis, instalasi MinIO, pembuatan Kubernetes Secret, serta deployment `kube-prometheus-stack` dan `thanos`.
 
