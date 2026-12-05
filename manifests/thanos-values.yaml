@@ -9,8 +9,22 @@ image:
 
 existingObjstoreSecret: "thanos-objstore-config"
 
+receive:
+  enabled: true
+  mode: standalone
+  replicaCount: 1
+  persistence:
+    enabled: false
+  resources:
+    requests:
+      memory: "256Mi"
+    limits:
+      memory: "512Mi"
+
 query:
   enabled: true
+  stores:
+    - "dnssrv+_grpc._tcp.thanos-receive.monitoring.svc.cluster.local"
   dnsDiscovery:
     enabled: true
     sidecarsService: "kube-prom-kube-prometheus-thanos-discovery"

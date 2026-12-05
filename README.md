@@ -97,12 +97,12 @@ Buka terminal terpisah untuk melakukan *port-forwarding* ke masing-masing layana
 
 | Layanan | Perintah Port-Forward | URL Akses Lokal | Kredensial Default |
 | :--- | :--- | :--- | :--- |
-| **Thanos Query** | `kubectl port-forward -n monitoring svc/thanos-query 9090:9090` | `http://localhost:9090` | - |
-| **Grafana** | `kubectl port-forward -n monitoring svc/kube-prom-grafana 3000:80` | `http://localhost:3000` | User: `admin` *(Password ditampilkan di akhir output script)* |
-| **MinIO Console** | `kubectl port-forward -n monitoring svc/minio-console 9001:9001` | `http://localhost:9001` | User: `admin` / Pass: `password123` |
+| **Thanos Query** | `kubectl port-forward -n monitoring svc/thanos-query 9090:9090` | `http://thanos.local` | - |
+| **Grafana** | `kubectl port-forward -n monitoring svc/kube-prom-grafana 3000:80` | `http://grafana.local` | User: `admin` *(Password ditampilkan di akhir output script)* |
+| **MinIO Console** | `kubectl port-forward -n monitoring svc/minio-console 9001:9001` | `http://minio.local` | User: `admin` / Pass: `password123` |
 
 ### Skenario Eksplorasi yang Disarankan
-1. **Cek Koneksi gRPC Stores:** Buka Thanos Query UI (`http://localhost:9090/stores`) untuk memverifikasi bahwa 2 endpoint **Sidecar** dan 1 endpoint **Store** terdaftar aktif.
+1. **Cek Koneksi gRPC Stores:** Buka Thanos Query UI (`http://thanos.local/stores`) untuk memverifikasi bahwa 2 endpoint **Sidecar** dan 1 endpoint **Store** terdaftar aktif.
 2. **Uji Deduplikasi HA:** Jalankan query `up` di tab **Graph** Thanos Query, lalu nyalakan/matikan fitur **Deduplication** untuk melihat bagaimana label `replica` dilebur menjadi satu metrik tunggal.
 3. **Integrasi Data Source Grafana:** Di Grafana, tambahkan Data Source tipe **Prometheus** dengan URL internal:
    `http://thanos-query.monitoring.svc.cluster.local:9090`
