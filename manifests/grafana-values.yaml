@@ -1,0 +1,41 @@
+replicas: 1
+
+adminUser: admin
+adminPassword: "admin123"
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 3000
+
+persistence:
+  enabled: false
+
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://kube-prom-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        isDefault: false
+        editable: true
+        jsonData:
+          timeInterval: "15s"
+      - name: Thanos
+        type: prometheus
+        access: proxy
+        url: http://thanos-query.monitoring.svc.cluster.local:9090
+        isDefault: true
+        editable: true
+        jsonData:
+          timeInterval: "15s"
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "256Mi"
+  limits:
+    cpu: "500m"
+    memory: "512Mi"

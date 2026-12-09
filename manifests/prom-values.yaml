@@ -3,8 +3,8 @@
 
 prometheus:
   prometheusSpec:
-    replicas: 2
-    retention: 6h
+    replicas: 1
+    retention: 2h
     replicaExternalLabelName: "replica"
     prometheusExternalLabelName: "cluster"
     externalLabels:

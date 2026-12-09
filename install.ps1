@@ -1,6 +1,6 @@
 # ==============================================================================
 # Script: install.ps1 (FINAL)
-# Deskripsi: Automasi Setup Lab Prometheus + Thanos + MinIO + Grafana + Ingress
+# Deskripsi: Automasi Setup Lab Prometheus + Thanos + MinIO + Grafana + Argo CD
 # Target: Docker Desktop Built-in Kubernetes
 # ==============================================================================
 
@@ -35,9 +35,17 @@ Get-Content $EnvFile | ForEach-Object {
     if ($line -and -not $line.StartsWith("#")) {
         $parts = $line -split "=", 2
         if ($parts.Length -eq 2) {
-            [Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+            $cleanVal = $parts[1].Trim().Trim('"').Trim("'")
+            [Environment]::SetEnvironmentVariable($parts[0].Trim(), $cleanVal, "Process")
         }
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($env:HOST_ARGOCD)) {
+    [Environment]::SetEnvironmentVariable("HOST_ARGOCD", "argocd.local", "Process")
+}
+if ([string]::IsNullOrWhiteSpace($env:ARGOCD_PASSWORD)) {
+    throw "Variabel 'ARGOCD_PASSWORD' belum diisi di file .env."
 }
 Write-Step "Variabel dari .env berhasil dimuat."
 
@@ -65,11 +73,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "Kubernetes di Docker Desktop belum aktif."
 }
 
-$NsExists = kubectl get namespace $env:NAMESPACE --ignore-not-found
-if (-Not $NsExists) {
-    kubectl create namespace $env:NAMESPACE
+foreach ($ns in @($env:NAMESPACE, "argocd")) {
+    $NsExists = kubectl get namespace $ns --ignore-not-found
+    if (-Not $NsExists) {
+        kubectl create namespace $ns | Out-Null
+    }
 }
-Write-Step "Cluster '$env:KUBE_CONTEXT' dan namespace '$env:NAMESPACE' siap."
+Write-Step "Cluster '$env:KUBE_CONTEXT', namespace '$env:NAMESPACE', dan 'argocd' siap."
 
 # ==============================================================================
 # PHASE 2: Generate Manifests & Values YAML
@@ -322,7 +332,72 @@ spec:
                   number: 9001
 "@
 Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
-Write-Step "Seluruh manifest YAML (MinIO, Secret, Values, dan Ingress) berhasil di-generate."
+
+# 6. Helm Values & Ingress Manifest untuk Argo CD (Ringan + HTTP behind Ingress)
+$ArgoValuesPath = Join-Path $ManifestsDir "argocd-values.yaml"
+$ArgoValuesContent = @"
+configs:
+  params:
+    server.insecure: true
+
+dex:
+  enabled: false
+
+notifications:
+  enabled: false
+
+applicationSet:
+  enabled: false
+
+controller:
+  resources:
+    requests:
+      memory: "256Mi"
+    limits:
+      memory: "512Mi"
+
+server:
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"
+
+repoServer:
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"
+"@
+Set-Content -Path $ArgoValuesPath -Value $ArgoValuesContent -Encoding UTF8
+
+$ArgoIngressPath = Join-Path $ManifestsDir "argocd-ingress.yaml"
+$ArgoIngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: argocd-ingress
+  namespace: argocd
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $env:HOST_ARGOCD
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: argocd-server
+                port:
+                  number: 80
+"@
+Set-Content -Path $ArgoIngressPath -Value $ArgoIngressContent -Encoding UTF8
+
+Write-Step "Seluruh manifest YAML (MinIO, Secret, Values, Ingress, dan Argo CD) berhasil di-generate."
 
 # ==============================================================================
 # PHASE 3: Update Helm Repositories & Install Ingress-Nginx
@@ -332,6 +407,7 @@ Write-Phase "PHASE 3: Helm Repositories & Ingress-Nginx Controller"
 helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
 helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
+helm repo add argo https://argoproj.github.io/argo-helm --force-update
 helm repo update
 
 Write-Step "Memastikan Ingress-Nginx Controller terpasang..."
@@ -356,9 +432,9 @@ kubectl wait --for=condition=complete job/minio-create-bucket -n $env:NAMESPACE 
 Write-Step "MinIO dan bucket '$env:MINIO_BUCKET' siap digunakan."
 
 # ==============================================================================
-# PHASE 5: Deploy Kube-Prometheus Stack, Thanos & Ingress
+# PHASE 5: Deploy Kube-Prometheus Stack, Thanos, Argo CD & Ingress
 # ==============================================================================
-Write-Phase "PHASE 5: Deploy Kube-Prometheus Stack, Thanos & Ingress"
+Write-Phase "PHASE 5: Deploy Kube-Prometheus Stack, Thanos, Argo CD & Ingress"
 
 Write-Step "Deploying Kube-Prometheus Stack..."
 helm upgrade --install $env:RELEASE_PROM prometheus-community/kube-prometheus-stack `
@@ -375,8 +451,31 @@ helm upgrade --install $env:RELEASE_THANOS bitnami/thanos `
 # Restart storegateway jika sebelumnya sempat CrashLoopBackOff sebelum MinIO siap
 kubectl delete pod -l app.kubernetes.io/component=storegateway -n $env:NAMESPACE --ignore-not-found | Out-Null
 
-Write-Step "Menerapkan Ingress rules..."
+Write-Step "Menerapkan Monitoring Ingress rules..."
 kubectl apply -f $IngressPath
+
+Write-Step "Deploying Argo CD..."
+helm upgrade --install argocd argo/argo-cd `
+    --namespace argocd --create-namespace `
+    -f $ArgoValuesPath `
+    --wait --timeout 10m
+
+kubectl apply -f $ArgoIngressPath
+
+# Sinkronkan password admin Argo CD dengan ARGOCD_PASSWORD dari .env
+$BcryptOutput = kubectl exec -n argocd deploy/argocd-server -- argocd account bcrypt --password $env:ARGOCD_PASSWORD
+$BcryptHash   = ($BcryptOutput | Select-Object -Last 1).Trim()
+$EncodedHash  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($BcryptHash))
+$EncodedMtime = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")))
+$PatchJson    = "{`"data`":{`"admin.password`":`"$EncodedHash`",`"admin.passwordMtime`":`"$EncodedMtime`"}}"
+$PatchFile    = Join-Path $ManifestsDir "argocd-secret-patch.json"
+Set-Content -Path $PatchFile -Value $PatchJson -Encoding Ascii
+kubectl patch secret argocd-secret -n argocd --type merge --patch-file $PatchFile | Out-Null
+Remove-Item $PatchFile -Force -ErrorAction SilentlyContinue
+kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found | Out-Null
+kubectl rollout restart deploy/argocd-server -n argocd | Out-Null
+kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
+Write-Step "Argo CD siap di http://$env:HOST_ARGOCD."
 
 # ==============================================================================
 # PHASE 6: Konfigurasi Hosts Windows, Verifikasi Pod & Ringkasan Akses
@@ -384,10 +483,12 @@ kubectl apply -f $IngressPath
 Write-Phase "PHASE 6: Konfigurasi Hosts Lokal & Verifikasi Pod"
 
 $HostsFile = "C:\Windows\System32\drivers\etc\hosts"
-$HostsEntry = "127.0.0.1 $env:HOST_THANOS $env:HOST_GRAFANA $env:HOST_MINIO"
+$AllDomains = @($env:HOST_THANOS, $env:HOST_GRAFANA, $env:HOST_MINIO, $env:HOST_ARGOCD)
 $HostsContent = Get-Content $HostsFile -Raw
+$MissingDomains = $AllDomains | Where-Object { $HostsContent -notmatch [regex]::Escape($_) }
 
-if ($HostsContent -notmatch [regex]::Escape($env:HOST_THANOS) -or $HostsContent -notmatch [regex]::Escape($env:HOST_MINIO)) {
+if ($MissingDomains.Count -gt 0) {
+    $HostsEntry = "127.0.0.1 $($MissingDomains -join ' ')"
     try {
         Add-Content -Path $HostsFile -Value "`n$HostsEntry" -ErrorAction Stop
         ipconfig /flushdns | Out-Null
@@ -401,13 +502,15 @@ if ($HostsContent -notmatch [regex]::Escape($env:HOST_THANOS) -or $HostsContent 
 }
 
 kubectl get pods -n $env:NAMESPACE
-kubectl get ingress -n $env:NAMESPACE
+kubectl get pods -n argocd
+kubectl get ingress -A
 
 $GrafanaPassBytes = [System.Convert]::FromBase64String((kubectl get secret -n $env:NAMESPACE "$env:RELEASE_PROM-grafana" -o jsonpath="{.data.admin-password}"))
 $GrafanaPass = [System.Text.Encoding]::UTF8.GetString($GrafanaPassBytes)
 
-Write-Host "`nSetup Lab Thanos Selesai! Akses langsung via Browser:" -ForegroundColor Green
+Write-Host "`nSetup Lab Monitoring & Argo CD Selesai! Akses langsung via Browser:" -ForegroundColor Green
 Write-Host "1. Thanos Query UI : http://$env:HOST_THANOS"
 Write-Host "2. Grafana UI      : http://$env:HOST_GRAFANA (User: admin | Pass: $GrafanaPass)"
 Write-Host "3. MinIO Console   : http://$env:HOST_MINIO (User: $env:MINIO_ROOT_USER | Pass: $env:MINIO_ROOT_PASSWORD)"
+Write-Host "4. Argo CD UI      : http://$env:HOST_ARGOCD (User: admin | Pass: $env:ARGOCD_PASSWORD)"
 Write-Host "`nURL Data Source Prometheus di Grafana: http://$env:RELEASE_THANOS-query.$env:NAMESPACE.svc.cluster.local:9090" -ForegroundColor Cyan
