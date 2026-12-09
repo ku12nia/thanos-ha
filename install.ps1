@@ -1,5 +1,5 @@
 # ==============================================================================
-# Script: install.ps1 (FINAL)
+# Script: install.ps1 (FINAL - ENV-SYNCED, ANTI-STUCK & TIMESTAMPED LOGS)
 # Deskripsi: Automasi Setup Lab Prometheus + Thanos + MinIO + Grafana + Argo CD
 # Target: Docker Desktop Built-in Kubernetes
 # ==============================================================================
@@ -16,9 +16,27 @@ function Write-Phase {
     Write-Host "==================================================================" -ForegroundColor Cyan
 }
 
-function Write-Step {
-    param([string]$Message)
-    Write-Host "[+] $Message" -ForegroundColor Green
+function Write-Log {
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$Message,
+        [System.ConsoleColor]$ForegroundColor = [System.ConsoleColor]::White
+    )
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Write-Host "[$timestamp] $Message" -ForegroundColor $ForegroundColor
+}
+
+function Assert-KubeApiHealthy {
+    param([int]$MaxAttempts = 12, [int]$DelaySeconds = 5)
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $null = cmd /c "kubectl --request-timeout=10s get --raw=/readyz 2>nul"
+        if ($LASTEXITCODE -eq 0) {
+            return $true
+        }
+        Write-Log "[WARN] Menunggu Kubernetes API server merespons ($attempt/$MaxAttempts)..." -ForegroundColor Yellow
+        Start-Sleep -Seconds $DelaySeconds
+    }
+    return $false
 }
 
 # ==============================================================================
@@ -32,7 +50,7 @@ if (-Not (Test-Path $EnvFile)) {
 
 Get-Content $EnvFile | ForEach-Object {
     $line = $_.Trim()
-    if ($line -and -not $line.StartsWith("#")) {
+    if ($line -and -not $line.StartsWith("#") -and ($line -match '^[A-Za-z_][A-Za-z0-9_]*=(.*)$')) {
         $parts = $line -split "=", 2
         if ($parts.Length -eq 2) {
             $cleanVal = $parts[1].Trim().Trim('"').Trim("'")
@@ -41,13 +59,63 @@ Get-Content $EnvFile | ForEach-Object {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($env:HOST_ARGOCD)) {
-    [Environment]::SetEnvironmentVariable("HOST_ARGOCD", "argocd.local", "Process")
-}
+# Normalisasi & Fallback Variabel .env (mendukung alias pendek maupun panjang)
+if ([string]::IsNullOrWhiteSpace($env:KUBE_CONTEXT))                 { $env:KUBE_CONTEXT = "docker-desktop" }
+if ([string]::IsNullOrWhiteSpace($env:NAMESPACE))                    { $env:NAMESPACE = "monitoring" }
+
+if ([string]::IsNullOrWhiteSpace($env:HOST_ARGOCD))                  { $env:HOST_ARGOCD = "argocd.local" }
+if ([string]::IsNullOrWhiteSpace($env:HOST_GRAFANA))                 { $env:HOST_GRAFANA = "grafana.local" }
+if ([string]::IsNullOrWhiteSpace($env:HOST_THANOS))                  { $env:HOST_THANOS = "thanos.local" }
+if ([string]::IsNullOrWhiteSpace($env:HOST_MINIO))                   { $env:HOST_MINIO = "minio.local" }
+
 if ([string]::IsNullOrWhiteSpace($env:ARGOCD_PASSWORD)) {
-    throw "Variabel 'ARGOCD_PASSWORD' belum diisi di file .env."
+    throw "Variabel 'ARGOCD_PASSWORD' wajib diisi di file .env."
 }
-Write-Step "Variabel dari .env berhasil dimuat."
+if ([string]::IsNullOrWhiteSpace($env:MINIO_ROOT_PASSWORD)) {
+    throw "Variabel 'MINIO_ROOT_PASSWORD' wajib diisi di file .env."
+}
+if ([string]::IsNullOrWhiteSpace($env:GRAFANA_PASSWORD)) {
+    throw "Variabel 'GRAFANA_PASSWORD' wajib diisi di file .env."
+}
+
+if ([string]::IsNullOrWhiteSpace($env:RELEASE_MINIO))                { $env:RELEASE_MINIO = "minio" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_ROOT_USER))              { $env:MINIO_ROOT_USER = "admin" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_BUCKET))                 { $env:MINIO_BUCKET = "thanos-data" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_IMAGE))                  { $env:MINIO_IMAGE = "pgsty/minio:latest" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_CLI_IMAGE))              { $env:MINIO_CLI_IMAGE = "amazon/aws-cli:latest" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_MEM_REQUEST))            { $env:MINIO_MEM_REQUEST = "256Mi" }
+if ([string]::IsNullOrWhiteSpace($env:MINIO_MEM_LIMIT))              { $env:MINIO_MEM_LIMIT = "512Mi" }
+
+if ([string]::IsNullOrWhiteSpace($env:RELEASE_PROM))                 { $env:RELEASE_PROM = "kube-prom" }
+if ([string]::IsNullOrWhiteSpace($env:PROM_REPLICAS))                { $env:PROM_REPLICAS = "1" }
+if ([string]::IsNullOrWhiteSpace($env:PROM_RETENTION))               { $env:PROM_RETENTION = "2h" }
+if ([string]::IsNullOrWhiteSpace($env:PROM_CPU_REQUEST)) {
+    $env:PROM_CPU_REQUEST = if ($env:PROM_CPU_REQ) { $env:PROM_CPU_REQ } else { "200m" }
+}
+if ([string]::IsNullOrWhiteSpace($env:PROM_MEM_REQUEST)) {
+    $env:PROM_MEM_REQUEST = if ($env:PROM_MEM_REQ) { $env:PROM_MEM_REQ } else { "512Mi" }
+}
+if ([string]::IsNullOrWhiteSpace($env:PROM_CPU_LIMIT)) {
+    $env:PROM_CPU_LIMIT = if ($env:PROM_CPU_LIM) { $env:PROM_CPU_LIM } else { "1000m" }
+}
+if ([string]::IsNullOrWhiteSpace($env:PROM_MEM_LIMIT)) {
+    $env:PROM_MEM_LIMIT = if ($env:PROM_MEM_LIM) { $env:PROM_MEM_LIM } else { "1536Mi" }
+}
+
+if ([string]::IsNullOrWhiteSpace($env:RELEASE_THANOS))               { $env:RELEASE_THANOS = "thanos" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_IMAGE_REGISTRY))        { $env:THANOS_IMAGE_REGISTRY = "quay.io" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_IMAGE_REPO))            { $env:THANOS_IMAGE_REPO = "thanos/thanos" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_IMAGE_TAG))             { $env:THANOS_IMAGE_TAG = "v0.37.2" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_STORE_PERSISTENCE))     { $env:THANOS_STORE_PERSISTENCE = "false" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_COMPACTOR_PERSISTENCE)) { $env:THANOS_COMPACTOR_PERSISTENCE = "false" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_QUERY_MEM_REQUEST))     { $env:THANOS_QUERY_MEM_REQUEST = "128Mi" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_QUERY_MEM_LIMIT))       { $env:THANOS_QUERY_MEM_LIMIT = "256Mi" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_STORE_MEM_REQUEST))     { $env:THANOS_STORE_MEM_REQUEST = "512Mi" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_STORE_MEM_LIMIT))       { $env:THANOS_STORE_MEM_LIMIT = "1Gi" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_COMPACTOR_MEM_REQUEST)) { $env:THANOS_COMPACTOR_MEM_REQUEST = "128Mi" }
+if ([string]::IsNullOrWhiteSpace($env:THANOS_COMPACTOR_MEM_LIMIT))   { $env:THANOS_COMPACTOR_MEM_LIMIT = "256Mi" }
+
+Write-Log "[OK] Variabel dari .env berhasil dimuat dan dinormalisasi." -ForegroundColor Green
 
 $RequiredTools = @("docker", "kubectl", "helm")
 foreach ($tool in $RequiredTools) {
@@ -60,7 +128,7 @@ docker info > $null 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop belum berjalan. Silakan jalankan Docker Desktop terlebih dahulu."
 }
-Write-Step "Docker Engine dan CLI (docker, kubectl, helm) siap."
+Write-Log "[OK] Docker Engine dan CLI (docker, kubectl, helm) siap." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 1: Validasi Cluster & Namespace
@@ -68,18 +136,14 @@ Write-Step "Docker Engine dan CLI (docker, kubectl, helm) siap."
 Write-Phase "PHASE 1: Validasi Cluster ($env:KUBE_CONTEXT) & Namespace"
 
 kubectl config use-context $env:KUBE_CONTEXT | Out-Null
-kubectl cluster-info > $null 2>&1
-if ($LASTEXITCODE -ne 0) {
-    throw "Kubernetes di Docker Desktop belum aktif."
+if (-Not (Assert-KubeApiHealthy)) {
+    throw "Kubernetes di Docker Desktop belum aktif atau API server tidak merespons."
 }
 
-foreach ($ns in @($env:NAMESPACE, "argocd")) {
-    $NsExists = kubectl get namespace $ns --ignore-not-found
-    if (-Not $NsExists) {
-        kubectl create namespace $ns | Out-Null
-    }
+foreach ($ns in @("ingress-nginx", $env:NAMESPACE, "argocd")) {
+    kubectl create namespace $ns --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 }
-Write-Step "Cluster '$env:KUBE_CONTEXT', namespace '$env:NAMESPACE', dan 'argocd' siap."
+Write-Log "[OK] Cluster '$env:KUBE_CONTEXT', namespace 'ingress-nginx', '$env:NAMESPACE', dan 'argocd' siap." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 2: Generate Manifests & Values YAML
@@ -122,22 +186,13 @@ spec:
               value: "$env:MINIO_ROOT_USER"
             - name: MINIO_ROOT_PASSWORD
               value: "$env:MINIO_ROOT_PASSWORD"
+            - name: MINIO_BROWSER_REDIRECT_URL
+              value: "http://$env:HOST_MINIO"
           ports:
             - containerPort: 9000
               name: api
             - containerPort: 9001
               name: console
-          resources:
-            requests:
-              memory: "$env:MINIO_MEM_REQUEST"
-            limits:
-              memory: "$env:MINIO_MEM_LIMIT"
-          volumeMounts:
-            - name: data
-              mountPath: /data
-      volumes:
-        - name: data
-          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -204,11 +259,17 @@ stringData:
 "@
 Set-Content -Path $ObjstoreSecretPath -Value $ObjstoreSecretContent -Encoding UTF8
 
-# 3. Helm Values Kube-Prometheus Stack (Disable nodeExporter untuk Docker Desktop)
+# 3. Helm Values Kube-Prometheus Stack (Password Grafana langsung sinkron dari .env)
 $PromValuesPath = Join-Path $ManifestsDir "prom-values.yaml"
 $PromValuesContent = @"
 nodeExporter:
   enabled: false
+
+alertmanager:
+  enabled: false
+
+grafana:
+  adminPassword: "$env:GRAFANA_PASSWORD"
 
 prometheus:
   prometheusSpec:
@@ -237,7 +298,7 @@ prometheus:
 "@
 Set-Content -Path $PromValuesPath -Value $PromValuesContent -Encoding UTF8
 
-# 4. Helm Values Thanos (Official Quay.io Image + Anti-OOM StoreGateway)
+# 4. Helm Values Thanos (Official Quay.io Image + Tolerant Probe & Anti-OOM)
 $ThanosValuesPath = Join-Path $ManifestsDir "thanos-values.yaml"
 $ThanosValuesContent = @"
 global:
@@ -268,17 +329,33 @@ queryFrontend:
 
 storegateway:
   enabled: true
+  persistence:
+    enabled: $env:THANOS_STORE_PERSISTENCE
+  extraFlags:
+    - "--store.enable-index-header-lazy-reader"
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 15
+    timeoutSeconds: 10
+    failureThreshold: 6
+  readinessProbe:
+    initialDelaySeconds: 20
+    periodSeconds: 10
+    timeoutSeconds: 10
+    failureThreshold: 6
   resources:
     requests:
       memory: "$env:THANOS_STORE_MEM_REQUEST"
     limits:
-      memory: "$env:THANOS_STORE_MEM_LIMIT"
+      memory: "1536Mi"
 
 compactor:
   enabled: true
   retentionResolutionRaw: 30d
   retentionResolution5m: 90d
   retentionResolution1h: 1y
+  persistence:
+    enabled: $env:THANOS_COMPACTOR_PERSISTENCE
   resources:
     requests:
       memory: "$env:THANOS_COMPACTOR_MEM_REQUEST"
@@ -287,53 +364,7 @@ compactor:
 "@
 Set-Content -Path $ThanosValuesPath -Value $ThanosValuesContent -Encoding UTF8
 
-# 5. Ingress Manifest untuk Thanos Query, Grafana, dan MinIO Console
-$IngressPath = Join-Path $ManifestsDir "monitoring-ingress.yaml"
-$IngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: monitoring-ingress
-  namespace: $env:NAMESPACE
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $env:HOST_THANOS
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $env:RELEASE_THANOS-query
-                port:
-                  number: 9090
-    - host: $env:HOST_GRAFANA
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $env:RELEASE_PROM-grafana
-                port:
-                  number: 80
-    - host: $env:HOST_MINIO
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $env:RELEASE_MINIO
-                port:
-                  number: 9001
-"@
-Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
-
-# 6. Helm Values & Ingress Manifest untuk Argo CD (Ringan + HTTP behind Ingress)
+# 5. Helm Values & Ingress Manifest untuk Argo CD (Ringan + HTTP behind Ingress)
 $ArgoValuesPath = Join-Path $ManifestsDir "argocd-values.yaml"
 $ArgoValuesContent = @"
 configs:
@@ -397,70 +428,155 @@ spec:
 "@
 Set-Content -Path $ArgoIngressPath -Value $ArgoIngressContent -Encoding UTF8
 
-Write-Step "Seluruh manifest YAML (MinIO, Secret, Values, Ingress, dan Argo CD) berhasil di-generate."
+Write-Log "[OK] Seluruh manifest YAML (MinIO, Secret, Values, dan Argo CD) berhasil di-generate." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 3: Update Helm Repositories & Install Ingress-Nginx
 # ==============================================================================
 Write-Phase "PHASE 3: Helm Repositories & Ingress-Nginx Controller"
 
-helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
-helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
-helm repo add argo https://argoproj.github.io/argo-helm --force-update
-helm repo update
+Write-Log "[INFO] Memperbarui repositori Helm..." -ForegroundColor Cyan
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update | Out-Null
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
+helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
+helm repo add argo https://argoproj.github.io/argo-helm --force-update | Out-Null
+helm repo update | Out-Null
 
-Write-Step "Memastikan Ingress-Nginx Controller terpasang..."
+$null = cmd /c "kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true 2>nul"
+
+Write-Log "[INFO] Memastikan Ingress-Nginx Controller terpasang..." -ForegroundColor Cyan
 helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --namespace ingress-nginx --create-namespace `
     --set controller.service.type=LoadBalancer `
     --wait --timeout 5m
+Write-Log "[OK] Ingress-Nginx Controller siap." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 4: Deploy MinIO & Secret Object Storage
 # ==============================================================================
 Write-Phase "PHASE 4: Deploy MinIO Object Storage & Secret"
 
-kubectl delete job minio-create-bucket -n $env:NAMESPACE --ignore-not-found | Out-Null
-kubectl apply -f $MinioManifestPath
-kubectl apply -f $ObjstoreSecretPath
+$null = cmd /c "kubectl delete job minio-create-bucket -n $env:NAMESPACE --ignore-not-found=true 2>nul"
+kubectl apply -f $MinioManifestPath | Out-Null
+kubectl apply -f $ObjstoreSecretPath | Out-Null
 
-Write-Step "Menunggu Pod MinIO siap (Ready)..."
-kubectl wait --for=condition=ready pod -l app=$env:RELEASE_MINIO -n $env:NAMESPACE --timeout=180s
-Write-Step "Menunggu Job pembuatan bucket '$env:MINIO_BUCKET' selesai..."
-kubectl wait --for=condition=complete job/minio-create-bucket -n $env:NAMESPACE --timeout=180s
-Write-Step "MinIO dan bucket '$env:MINIO_BUCKET' siap digunakan."
+Write-Log "[INFO] Menunggu Pod MinIO siap (Ready)..." -ForegroundColor Cyan
+kubectl wait --for=condition=ready pod -l app=$env:RELEASE_MINIO -n $env:NAMESPACE --timeout=240s | Out-Null
+Write-Log "[INFO] Menunggu Job pembuatan bucket '$env:MINIO_BUCKET' selesai..." -ForegroundColor Cyan
+kubectl wait --for=condition=complete job/minio-create-bucket -n $env:NAMESPACE --timeout=240s | Out-Null
+Write-Log "[OK] MinIO dan bucket '$env:MINIO_BUCKET' siap digunakan." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 5: Deploy Kube-Prometheus Stack, Thanos, Argo CD & Ingress
 # ==============================================================================
 Write-Phase "PHASE 5: Deploy Kube-Prometheus Stack, Thanos, Argo CD & Ingress"
 
-Write-Step "Deploying Kube-Prometheus Stack..."
+if (-Not (Assert-KubeApiHealthy)) {
+    throw "Kubernetes API server tidak merespons sebelum deploy kube-prom."
+}
+
+Write-Log "[INFO] Deploying Kube-Prometheus Stack..." -ForegroundColor Cyan
 helm upgrade --install $env:RELEASE_PROM prometheus-community/kube-prometheus-stack `
     --namespace $env:NAMESPACE `
     -f $PromValuesPath `
-    --wait --timeout 10m
+    --wait --timeout 15m
+if ($LASTEXITCODE -ne 0) {
+    throw "Deploy $env:RELEASE_PROM gagal atau timeout."
+}
+Write-Log "[OK] Kube-Prometheus Stack berhasil di-deploy." -ForegroundColor Green
 
-Write-Step "Deploying Thanos ($env:THANOS_IMAGE_REGISTRY/$env:THANOS_IMAGE_REPO`:$env:THANOS_IMAGE_TAG)..."
+if (-Not (Assert-KubeApiHealthy)) {
+    throw "Kubernetes API server tidak merespons sebelum deploy Thanos."
+}
+
+Write-Log "[INFO] Deploying Thanos ($env:THANOS_IMAGE_REGISTRY/$env:THANOS_IMAGE_REPO`:$env:THANOS_IMAGE_TAG)..." -ForegroundColor Cyan
+$thanosStatus = cmd /c "helm status $env:RELEASE_THANOS -n $env:NAMESPACE -o json 2>nul"
+if ($thanosStatus -match '"status":"failed"' -or $thanosStatus -match '"status":"pending-') {
+    Write-Log "[WARN] Membersihkan rilis Thanos yang gagal sebelumnya..." -ForegroundColor Yellow
+    $null = cmd /c "helm uninstall $env:RELEASE_THANOS -n $env:NAMESPACE --no-hooks 2>nul"
+}
 helm upgrade --install $env:RELEASE_THANOS bitnami/thanos `
     --namespace $env:NAMESPACE `
     -f $ThanosValuesPath `
-    --wait --timeout 10m
+    --wait --timeout 15m
+if ($LASTEXITCODE -ne 0) {
+    throw "Deploy $env:RELEASE_THANOS gagal atau timeout."
+}
+Write-Log "[OK] Thanos berhasil di-deploy." -ForegroundColor Green
 
 # Restart storegateway jika sebelumnya sempat CrashLoopBackOff sebelum MinIO siap
-kubectl delete pod -l app.kubernetes.io/component=storegateway -n $env:NAMESPACE --ignore-not-found | Out-Null
+$null = cmd /c "kubectl delete pod -l app.kubernetes.io/component=storegateway -n $env:NAMESPACE --ignore-not-found=true 2>nul"
 
-Write-Step "Menerapkan Monitoring Ingress rules..."
-kubectl apply -f $IngressPath
+# Deteksi otomatis nama Service Thanos Query (thanos-query vs thanos-querier)
+$ThanosQuerySvcName = "$env:RELEASE_THANOS-query"
+$svcCheck = cmd /c "kubectl get svc $ThanosQuerySvcName -n $env:NAMESPACE -o name 2>nul"
+if ([string]::IsNullOrWhiteSpace($svcCheck)) {
+    $altSvc = cmd /c "kubectl get svc -n $env:NAMESPACE -l app.kubernetes.io/component=query -o jsonpath='{.items[0].metadata.name}' 2>nul"
+    if (-Not [string]::IsNullOrWhiteSpace($altSvc)) {
+        $ThanosQuerySvcName = $altSvc.Trim("'")
+    }
+}
+Write-Log "[INFO] Menggunakan Service Thanos Query: $ThanosQuerySvcName" -ForegroundColor Cyan
 
-Write-Step "Deploying Argo CD..."
+# Generate & terapkan Ingress Manifest untuk Thanos Query, Grafana, dan MinIO Console
+$IngressPath = Join-Path $ManifestsDir "monitoring-ingress.yaml"
+$IngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: monitoring-ingress
+  namespace: $env:NAMESPACE
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $env:HOST_THANOS
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $ThanosQuerySvcName
+                port:
+                  number: 9090
+    - host: $env:HOST_GRAFANA
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $env:RELEASE_PROM-grafana
+                port:
+                  number: 80
+    - host: $env:HOST_MINIO
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $env:RELEASE_MINIO
+                port:
+                  number: 9001
+"@
+Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
+
+Write-Log "[INFO] Menerapkan Monitoring Ingress rules..." -ForegroundColor Cyan
+kubectl apply -f $IngressPath | Out-Null
+
+Write-Log "[INFO] Deploying Argo CD..." -ForegroundColor Cyan
 helm upgrade --install argocd argo/argo-cd `
     --namespace argocd --create-namespace `
     -f $ArgoValuesPath `
     --wait --timeout 10m
+if ($LASTEXITCODE -ne 0) {
+    throw "Deploy Argo CD gagal atau timeout."
+}
 
-kubectl apply -f $ArgoIngressPath
+kubectl apply -f $ArgoIngressPath | Out-Null
 
 # Sinkronkan password admin Argo CD dengan ARGOCD_PASSWORD dari .env
 $BcryptOutput = kubectl exec -n argocd deploy/argocd-server -- argocd account bcrypt --password $env:ARGOCD_PASSWORD
@@ -472,10 +588,10 @@ $PatchFile    = Join-Path $ManifestsDir "argocd-secret-patch.json"
 Set-Content -Path $PatchFile -Value $PatchJson -Encoding Ascii
 kubectl patch secret argocd-secret -n argocd --type merge --patch-file $PatchFile | Out-Null
 Remove-Item $PatchFile -Force -ErrorAction SilentlyContinue
-kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found | Out-Null
+$null = cmd /c "kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found=true 2>nul"
 kubectl rollout restart deploy/argocd-server -n argocd | Out-Null
-kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
-Write-Step "Argo CD siap di http://$env:HOST_ARGOCD."
+kubectl rollout status deploy/argocd-server -n argocd --timeout=120s | Out-Null
+Write-Log "[OK] Argo CD siap di http://$env:HOST_ARGOCD." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 6: Konfigurasi Hosts Windows, Verifikasi Pod & Ringkasan Akses
@@ -492,25 +608,24 @@ if ($MissingDomains.Count -gt 0) {
     try {
         Add-Content -Path $HostsFile -Value "`n$HostsEntry" -ErrorAction Stop
         ipconfig /flushdns | Out-Null
-        Write-Step "Berhasil menambahkan '$HostsEntry' ke file hosts Windows."
+        Write-Log "[OK] Berhasil menambahkan '$HostsEntry' ke file hosts Windows." -ForegroundColor Green
     } catch {
-        Write-Host "[!] Gagal menulis ke $HostsFile (butuh Administrator). Jalankan manual di PowerShell Admin:" -ForegroundColor Yellow
-        Write-Host "    Add-Content -Path `"$HostsFile`" -Value `"`n$HostsEntry`"" -ForegroundColor White
+        Write-Log "[WARN] Gagal menulis ke $HostsFile (butuh Administrator). Jalankan manual di PowerShell Admin:" -ForegroundColor Yellow
+        Write-Log "       Add-Content -Path `"$HostsFile`" -Value `"`n$HostsEntry`"" -ForegroundColor White
     }
 } else {
-    Write-Step "Entri domain lokal sudah terdaftar di file hosts Windows."
+    Write-Log "[OK] Entri domain lokal sudah terdaftar di file hosts Windows." -ForegroundColor Green
 }
 
 kubectl get pods -n $env:NAMESPACE
 kubectl get pods -n argocd
 kubectl get ingress -A
 
-$GrafanaPassBytes = [System.Convert]::FromBase64String((kubectl get secret -n $env:NAMESPACE "$env:RELEASE_PROM-grafana" -o jsonpath="{.data.admin-password}"))
-$GrafanaPass = [System.Text.Encoding]::UTF8.GetString($GrafanaPassBytes)
-
-Write-Host "`nSetup Lab Monitoring & Argo CD Selesai! Akses langsung via Browser:" -ForegroundColor Green
+Write-Host "`n==================================================================" -ForegroundColor Green
+Write-Host " [OK] SETUP LAB MONITORING & ARGO CD SELESAI!" -ForegroundColor Green
+Write-Host "==================================================================" -ForegroundColor Green
 Write-Host "1. Thanos Query UI : http://$env:HOST_THANOS"
-Write-Host "2. Grafana UI      : http://$env:HOST_GRAFANA (User: admin | Pass: $GrafanaPass)"
+Write-Host "2. Grafana UI      : http://$env:HOST_GRAFANA (User: admin | Pass: $env:GRAFANA_PASSWORD)"
 Write-Host "3. MinIO Console   : http://$env:HOST_MINIO (User: $env:MINIO_ROOT_USER | Pass: $env:MINIO_ROOT_PASSWORD)"
 Write-Host "4. Argo CD UI      : http://$env:HOST_ARGOCD (User: admin | Pass: $env:ARGOCD_PASSWORD)"
-Write-Host "`nURL Data Source Prometheus di Grafana: http://$env:RELEASE_THANOS-query.$env:NAMESPACE.svc.cluster.local:9090" -ForegroundColor Cyan
+Write-Host "`nURL Data Source Prometheus di Grafana: http://$ThanosQuerySvcName.$env:NAMESPACE.svc.cluster.local:9090" -ForegroundColor Cyan
