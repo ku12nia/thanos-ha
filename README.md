@@ -1,3 +1,20 @@
+![Jenkins](https://img.shields.io/badge/Jenkins-CI-blue?logo=jenkins)
+![ArgoCD](https://img.shields.io/badge/ArgoCD-CD-orange?logo=argo)
+![Kubernetes](https://img.shields.io/badge/Kubernetes-GitOps-blue?logo=kubernetes)
+![Docker](https://img.shields.io/badge/Docker-Desktop-2496ED?logo=docker)
+![Vagrant](https://img.shields.io/badge/Vagrant-Virtualization-1563FF?logo=vagrant)
+![Terraform](https://img.shields.io/badge/Terraform-Infrastructure-7B42BC?logo=terraform)
+![Nexus](https://img.shields.io/badge/Nexus-Repository-1B1C1D?logo=sonatype)
+![SonarQube](https://img.shields.io/badge/SonarQube-Security-4E9BCD?logo=sonarqube)
+![Postgres](https://img.shields.io/badge/PostgreSQL-Database-336791?logo=postgresql)
+![Vault](https://img.shields.io/badge/Vault-Secrets-FF0000?logo=vault)
+![Prometheus](https://img.shields.io/badge/Prometheus-Monitoring-E6522C?logo=prometheus)
+![Thanos](https://img.shields.io/badge/Thanos-HA_Metrics-7B42BC?logo=prometheus)
+![Grafana](https://img.shields.io/badge/Grafana-Dashboard-F46800?logo=grafana)
+![MinIO](https://img.shields.io/badge/MinIO-Object_Storage-C72E49?logo=minio)
+![Artemis](https://img.shields.io/badge/ActiveMQ_Artemis-Message_Broker-D22128?logo=apache&logoColor=white)
+[![LinkedIn](https://img.shields.io/badge/Connect-LinkedIn-0A66C2?logo=linkedin)](https://www.linkedin.com/in/dedimohammadkurnia/)
+
 # Thanos & Prometheus HA Observability Lab (Minikube)
 
 Proyek laboratorium lokal yang terotomasi menggunakan PowerShell untuk mensimulasikan arsitektur monitoring skala produksi berbasis **Prometheus High Availability (HA)**, **Thanos**, **MinIO (S3-Compatible Object Storage)**, dan **Grafana** di atas **Minikube**.
